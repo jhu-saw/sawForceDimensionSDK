@@ -5,6 +5,10 @@ Change log
 ===========
 
 * New features:
+  * Added per-device fixed base frames for Cartesian state and commands.
+  * Reuse retained initialization, home devices asynchronously on request, and support full recalibration through unhome/home or configuration.
+  * Add a Home button to the Qt widget and fault devices on initialization or pose-read errors.
+  * Keep gripper position valid when optional velocity or effort readings are unavailable.
   * Updated the Falcon button bridge and example motion scripts for current CRTK behavior.
   * Unified ROS 1 and ROS 2 support through the current `cisst_ral` and cisst bridges.
 * Build:

@@ -45,8 +45,8 @@ class example_application:
         if not self.arm.enable(10):
             sys.exit('failed to enable within 10 seconds')
         print('starting home')
-        if not self.arm.home(10):
-            sys.exit('failed to home within 10 seconds')
+        if not self.arm.home(60):
+            sys.exit('failed to home within 60 seconds')
 
     # direct cartesian control example
     def xyz_motion(self):

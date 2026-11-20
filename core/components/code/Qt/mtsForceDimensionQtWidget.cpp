@@ -62,6 +62,7 @@ mtsForceDimensionQtWidget::mtsForceDimensionQtWidget(const std::string & compone
         m_device_interface->AddFunction("free", Device.free);
         m_device_interface->AddFunction("period_statistics", Device.period_statistics);
         m_device_interface->AddFunction("get_button_names", Device.get_button_names);
+        m_device_interface->AddFunction("operating_state", Device.operating_state);
     }
 
     setupUi();
@@ -178,6 +179,13 @@ void mtsForceDimensionQtWidget::setupUi(void)
     QPOState->setupUi();
     systemLayout->addWidget(QPOState);
 
+    QPushButton * homeButton = new QPushButton("Home");
+    homeButton->setObjectName("homeButton");
+    homeButton->setToolTip("Send the home command; the device may move during homing");
+    systemLayout->addWidget(homeButton);
+    connect(homeButton, SIGNAL(clicked()),
+            this, SLOT(SlotHome()));
+
     systemLayout->addStretch();
 
     setLayout(mainLayout);
@@ -213,12 +221,50 @@ void mtsForceDimensionQtWidget::timerEvent(QTimerEvent * CMN_UNUSED(event))
     QMIntervalStatistics->SetValue(IntervalStatistics);
 }
 
+void mtsForceDimensionQtWidget::SlotHome(void)
+{
+    // The operating-state widget already registered this required function.
+    mtsFunctionWrite * stateCommand = m_device_interface->GetFunctionWrite("state_command");
+    if (stateCommand) {
+        (*stateCommand)(std::string("home"));
+    }
+}
+
 void mtsForceDimensionQtWidget::SlotHold(void)
 {
-    Device.hold();
+    if (EnableIfNeeded()) {
+        Device.hold();
+    }
 }
 
 void mtsForceDimensionQtWidget::SlotFree(void)
 {
-    Device.free();
+    if (EnableIfNeeded()) {
+        Device.free();
+    }
+}
+
+bool mtsForceDimensionQtWidget::EnableIfNeeded(void)
+{
+    prmOperatingState state;
+    if (!Device.operating_state(state) || !state.Valid()) {
+        return false;
+    }
+    // Preserve requests made during homing; the device handles them when it finishes.
+    if (state.IsBusy() && state.SubState() == "HOMING") {
+        return true;
+    }
+    if (!state.IsHomed()) {
+        return false;
+    }
+    if (state.State() == prmOperatingState::ENABLED) {
+        return true;
+    }
+    if (state.State() != prmOperatingState::DISABLED) {
+        return false;
+    }
+    mtsFunctionWrite * stateCommand = m_device_interface->GetFunctionWrite("state_command");
+    // Both commands use the device interface queue, preserving their order.
+    // The device rejects control commands if enabling fails.
+    return stateCommand && (*stateCommand)(std::string("enable"));
 }

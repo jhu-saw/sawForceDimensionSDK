@@ -54,12 +54,14 @@ class CISST_EXPORT mtsForceDimensionQtWidget : public QWidget, public mtsCompone
 
  private slots:
     void timerEvent(QTimerEvent * event);
+    void SlotHome(void);
     void SlotHold(void);
     void SlotFree(void);
 
  private:
     //! setup GUI
     void setupUi(void);
+    bool EnableIfNeeded(void);
     int TimerPeriodInMilliseconds;
 
  protected:
@@ -74,6 +76,7 @@ class CISST_EXPORT mtsForceDimensionQtWidget : public QWidget, public mtsCompone
         mtsFunctionVoid free;
         mtsFunctionRead period_statistics;
         mtsFunctionRead get_button_names;
+        mtsFunctionRead operating_state;
     } Device;
 
  private:

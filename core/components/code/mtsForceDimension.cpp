@@ -30,6 +30,11 @@ http://www.cisst.org/cisst/license.txt.
 #include <cisstParameterTypes/prmStateJoint.h>
 #include <cisstParameterTypes/prmEventButton.h>
 
+#include "mtsForceDimensionDevice.h"
+
+#include <chrono>
+#include <cmath>
+#include <stdexcept>
 #include <json/json.h> // in order to read config file
 
 #include <drdc.h>
@@ -37,87 +42,24 @@ http://www.cisst.org/cisst/license.txt.
 
 CMN_IMPLEMENT_SERVICES_DERIVED_ONEARG(mtsForceDimension, mtsTaskContinuous, mtsTaskContinuousConstructorArg);
 
-class mtsForceDimensionDevice
-{
-public:
-    typedef std::list<mtsInterfaceProvided *> ButtonInterfaces;
-
-    mtsForceDimensionDevice(const int deviceId,
-                            const std::string & name,
-                            mtsStateTable * stateTable,
-                            mtsInterfaceProvided * interfaceProvided,
-                            const ButtonInterfaces & buttonInterfaces);
-    void Startup(void);
-    void Run(void);
-    void Cleanup(void);
-    inline const std::string & Name(void) const {
-        return m_name;
-    }
-
-    void GetButtonNames(std::list<std::string> & result) const;
-
-protected:
-    void GetRobotData(void);
-    void SetControlMode(const mtsForceDimension::ControlModeType & mode);
-
-    // crtk state
-    void state_command(const std::string & command);
-    prmOperatingState m_operating_state;
-    mtsFunctionWrite m_operating_state_event;
-
-    void servo_cp(const prmPositionCartesianSet & newPosition);
-    void body_servo_cf(const prmForceCartesianSet & newForce);
-    void move_cp(const prmPositionCartesianSet & newPosition);
-    void gripper_servo_jf(const prmForceTorqueJointSet & effortGripper);
-    void use_gravity_compensation(const bool & gravityCompensation);
-    void hold(void);
-    void free(void);
-
-    int m_device_id;
-    std::string m_device_id_string;
-    std::string m_name;
-    mtsStateTable * m_state_table;
-    mtsInterfaceProvided * m_interface;
-
-    uint mPreviousButtonMask;
-    struct ButtonData {
-        std::string Name;
-        mtsFunctionWrite Function;
-        bool Pressed;
-    };
-    typedef std::list<ButtonData *> ButtonsData;
-
-    ButtonsData mButtonCallbacks;
-
-    double m_gripper_direction;
-
-    prmPositionCartesianGet m_measured_cp, m_setpoint_cp;
-    prmVelocityCartesianGet m_measured_cv;
-    prmForceCartesianGet m_body_measured_cf;
-
-    prmStateJoint m_gripper_measured_js;
-    vctMatRot3 m_orientation;
-
-    mtsForceDimension::ControlModeType mControlMode;
-
-    bool m_new_servo_cp;
-    prmPositionCartesianSet m_servo_cp;
-    prmForceCartesianSet m_body_servo_cf;
-    double m_gripper_servo_jf;
-    double m_gripper_servo_jp;
-};
-
-
 mtsForceDimensionDevice::mtsForceDimensionDevice(const int deviceId,
                                                  const std::string & name,
+                                                 const prmBaseFrame & baseFrame,
+                                                 const bool forceInitialization,
                                                  mtsStateTable * stateTable,
                                                  mtsInterfaceProvided * interfaceProvided,
                                                  const mtsForceDimensionDevice::ButtonInterfaces & buttonInterfaces):
     m_device_id(deviceId),
     m_name(name),
+    m_base_frame(baseFrame),
+    m_force_initialization(forceInitialization),
+    m_initialized(false),
     m_state_table(stateTable),
     m_interface(interfaceProvided)
 {
+
+    m_base_transform.From(m_base_frame.transform());
+    mPreviousButtonMask = 0;
 
     // set gripper direction
     if (dhdIsLeftHanded(m_device_id)) {
@@ -157,13 +99,24 @@ mtsForceDimensionDevice::mtsForceDimensionDevice(const int deviceId,
     m_gripper_servo_jf = 0.0;
     m_gripper_direction = 1.0;
 
-    m_measured_cp.SetReferenceFrame(m_name + "_base");
+    m_operating_state.State() = prmOperatingState::DISABLED;
+    m_operating_state.IsHomed() = false;
+    m_local_measured_cp.SetReferenceFrame(m_name + "_base");
+    m_local_measured_cp.SetMovingFrame(m_name);
+    m_local_measured_cv.SetReferenceFrame(m_name + "_base");
+    m_local_measured_cv.SetMovingFrame(m_name);
+    m_measured_cv.SetReferenceFrame(m_base_frame.reference_frame());
+    m_measured_cv.SetMovingFrame(m_name);
+    m_measured_cp.SetReferenceFrame(m_base_frame.reference_frame());
     m_measured_cp.SetMovingFrame(m_name);
-    m_setpoint_cp.SetReferenceFrame(m_name + "_base");
+    m_setpoint_cp.SetReferenceFrame(m_base_frame.reference_frame());
     m_setpoint_cp.SetMovingFrame(m_name);
 
     m_state_table->SetAutomaticAdvance(false);
     m_state_table->AddData(m_operating_state, "operating_state");
+    m_state_table->AddData(m_base_frame, "base_frame");
+    m_state_table->AddData(m_local_measured_cp, "local/measured_cp");
+    m_state_table->AddData(m_local_measured_cv, "local/measured_cv");
     m_state_table->AddData(m_measured_cp, "measured_cp");
     m_state_table->AddData(m_measured_cv, "measured_cv");
     m_state_table->AddData(m_body_measured_cf, "body/measured_cf");
@@ -177,6 +130,9 @@ mtsForceDimensionDevice::mtsForceDimensionDevice(const int deviceId,
         // system messages
         m_interface->AddMessageEvents();
         // state
+        m_interface->AddCommandReadState(*m_state_table, m_base_frame, "base_frame");
+        m_interface->AddCommandReadState(*m_state_table, m_local_measured_cp, "local/measured_cp");
+        m_interface->AddCommandReadState(*m_state_table, m_local_measured_cv, "local/measured_cv");
         m_interface->AddCommandReadState(*m_state_table, m_measured_cp,
                                          "measured_cp");
         m_interface->AddCommandReadState(*m_state_table, m_measured_cv,
@@ -232,37 +188,151 @@ mtsForceDimensionDevice::mtsForceDimensionDevice(const int deviceId,
 }
 
 
+void mtsForceDimensionDevice::InvalidateData(void)
+{
+    m_measured_cp.SetValid(false);
+    m_local_measured_cp.SetValid(false);
+    m_measured_cv.SetValid(false);
+    m_local_measured_cv.SetValid(false);
+    m_setpoint_cp.SetValid(false);
+    m_body_measured_cf.SetValid(false);
+    m_gripper_measured_js.SetValid(false);
+}
+
+bool mtsForceDimensionDevice::InitializationError(const std::string & message)
+{
+    // Called only by the component thread, after the SDK worker has finished.
+    // A failed validation can leave the SDK initialized but unverified.
+    m_force_reinitialization = true;
+    m_initialized = false;
+    mControlMode = mtsForceDimension::UNDEFINED;
+    m_new_servo_cp = false;
+    InvalidateData();
+    drdStop(false, m_device_id);
+    m_operating_state.IsHomed() = false;
+    m_operating_state.IsBusy() = false;
+    m_operating_state.SubState().clear();
+    m_operating_state.State() = prmOperatingState::FAULT;
+    m_operating_state_event(m_operating_state);
+    m_interface->SendError(m_name + ": " + message + " [id:" + m_device_id_string + "]");
+    return false;
+}
+
+bool mtsForceDimensionDevice::InitializeDevice(const bool force)
+{
+    if (m_initialization.valid()) {
+        m_interface->SendWarning(m_name + ": initialization is already in progress");
+        return false;
+    }
+    if (m_initialized && drdStop(false, m_device_id) < 0) {
+        return InitializationError(std::string("failed to stop before initialization: ") + dhdErrorGetLastStr());
+    }
+    m_initialized = false;
+    mControlMode = mtsForceDimension::UNDEFINED;
+    m_new_servo_cp = false;
+    m_body_servo_cf.Force().SetAll(0.0);
+    m_gripper_servo_jf = 0.0;
+    InvalidateData();
+    m_disable_after_initialization = false;
+    m_mode_after_initialization = mtsForceDimension::SERVO_CP;
+    m_gravity_after_initialization = true;
+    m_operating_state.IsHomed() = false;
+    m_operating_state.IsBusy() = true;
+    m_operating_state.SubState() = "HOMING";
+    m_operating_state.State() = prmOperatingState::DISABLED;
+    m_operating_state_event(m_operating_state);
+    m_interface->SendStatus(m_name + ": checking initialization; device may move if homing is needed");
+
+    // Homing must not block command processing in the component thread.
+    // Each worker owns its device's SDK calls until its result is collected.
+    // It never accesses cisst state, interfaces, or another device's SDK ID.
+    const int id = m_device_id;
+    const bool forceInitialization = force || m_force_reinitialization;
+    try {
+        m_initialization = std::async(std::launch::async, [id, forceInitialization]() {
+            InitializationResult result;
+            // AutoInit is sufficient for normal homing. On omega.7 with SDK
+            // 3.17.7, repeated CheckInit calls sweep the endstops even while
+            // initialized. Reserve that validation for forced recalibration.
+            if (!drdIsSupported(id)) {
+                result.Error = "device does not support DRD initialization";
+            } else if (!forceInitialization && drdIsInitialized(id)) {
+                result.Reused = true;
+            } else if (drdAutoInit(id) < 0) {
+                result.Error = std::string("failed to auto init: ") + dhdErrorGetLastStr();
+            } else if (forceInitialization && drdCheckInit(id) < 0) {
+                result.Error = std::string("failed to validate initialization: ") + dhdErrorGetLastStr();
+            }
+            // Brake while waiting for the component thread to accept the result.
+            if (drdStop(false, id) < 0 && result.Error.empty()) {
+                result.Error = std::string("failed to stop initialization: ") + dhdErrorGetLastStr();
+            }
+            return result;
+        });
+    } catch (const std::exception & error) {
+        return InitializationError(std::string("failed to launch initialization: ") + error.what());
+    }
+    return true;
+}
+
+void mtsForceDimensionDevice::FinishInitialization(void)
+{
+    if (!m_initialization.valid()
+        || m_initialization.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+        return;
+    }
+    InitializationResult result;
+    try {
+        result = m_initialization.get();
+    } catch (const std::exception & error) {
+        InitializationError(std::string("initialization worker failed: ") + error.what());
+        return;
+    }
+    if (!result.Error.empty()) {
+        InitializationError(result.Error);
+        return;
+    }
+    GetRobotData();
+    if (!m_measured_cp.Valid()) {
+        InitializationError(std::string("failed to read initialized pose: ") + dhdErrorGetLastStr());
+        return;
+    }
+    m_initialized = true;
+    m_force_reinitialization = false;
+    m_operating_state.IsHomed() = true;
+    m_operating_state.IsBusy() = false;
+    m_operating_state.SubState().clear();
+    if (!m_disable_after_initialization) {
+        m_operating_state.State() = prmOperatingState::ENABLED;
+        if (!SetControlMode(m_mode_after_initialization)) {
+            return;
+        }
+        use_gravity_compensation(m_gravity_after_initialization);
+    }
+    m_operating_state_event(m_operating_state);
+    m_interface->SendStatus(m_name + (result.Reused ? ": reusing existing initialization" : ": initialized"));
+}
+
 void mtsForceDimensionDevice::Startup(void)
 {
-    if (!drdIsInitialized(m_device_id)) {
-        if (drdAutoInit(m_device_id) < 0) {
-            m_interface->SendError(m_name + ": failed to auto init, last reported error is: "
-                                   + dhdErrorGetLastStr() + " [id:" + m_device_id_string + "]");
-        } else {
-            m_interface->SendStatus(m_name + ": properly initialized");
-            m_operating_state.IsHomed() = true;
-            m_operating_state.State() = prmOperatingState::ENABLED;
-            m_operating_state_event(m_operating_state);
-        }
-    } else {
-        m_operating_state.IsHomed() = true;
-        m_operating_state.State() = prmOperatingState::ENABLED;
-        m_operating_state_event(m_operating_state);
-    }
-
-    // set gripper direction
-    if (m_gripper_direction == -1.0) {
-        m_interface->SendStatus(m_name + ": is left handed");
-    } else {
-        m_interface->SendStatus(m_name + ": is right handed or symmetrical");
-    }
-
-    drdStop(true, m_device_id);
-
-    // update current state
     m_state_table->Start();
-    GetRobotData();
-    SetControlMode(mtsForceDimension::SERVO_CP);
+    m_initialized = false;
+    m_force_reinitialization = m_force_initialization;
+    m_operating_state.State() = prmOperatingState::DISABLED;
+    m_operating_state.IsHomed() = false;
+    m_operating_state.IsBusy() = false;
+    InvalidateData();
+    if (drdStop(false, m_device_id) < 0) {
+        InitializationError(std::string("failed to disable device at startup: ") + dhdErrorGetLastStr());
+    } else {
+        // Controller initialization survives application restarts while powered.
+        // Adopt it without moving the device or starting regulation.
+        m_initialized = drdIsInitialized(m_device_id);
+        m_operating_state.IsHomed() = m_initialized;
+        m_operating_state_event(m_operating_state);
+        m_interface->SendStatus(m_name + (m_initialized
+            ? ": reusing existing initialization" : ": waiting for home command"));
+    }
     m_state_table->Advance();
 }
 
@@ -270,31 +340,50 @@ void mtsForceDimensionDevice::Run(void)
 {
     m_state_table->Start();
 
-    // process mts commands
+    // Process commands even during homing; only the worker uses the SDK then.
     m_interface->ProcessMailBoxes();
+    FinishInitialization();
 
-    // get robot data
+    if (!m_initialized) {
+        m_state_table->Advance();
+        return;
+    }
+
+    // Read the initialized device even when disabled; control remains off.
     GetRobotData();
+    if (!m_measured_cp.Valid()) {
+        InitializationError(std::string("failed to read pose: ") + dhdErrorGetLastStr());
+        m_state_table->Advance();
+        return;
+    }
+
+    if (m_operating_state.State() != prmOperatingState::ENABLED) {
+        m_state_table->Advance();
+        return;
+    }
 
     // control mode
     switch (mControlMode) {
-    case mtsForceDimension::SERVO_CF:
-        dhdSetForceAndTorqueAndGripperForce(m_body_servo_cf.Force()[0],
-                                            m_body_servo_cf.Force()[1],
-                                            m_body_servo_cf.Force()[2],
-                                            m_body_servo_cf.Force()[3],
-                                            m_body_servo_cf.Force()[4],
-                                            m_body_servo_cf.Force()[5],
+    case mtsForceDimension::SERVO_CF: {
+        // Wrenches are applied at the handle, so rotate without a moment arm.
+        const vct3 force = m_base_transform.Rotation().Inverse()
+            * vct3(m_body_servo_cf.Force()[0], m_body_servo_cf.Force()[1], m_body_servo_cf.Force()[2]);
+        const vct3 torque = m_base_transform.Rotation().Inverse()
+            * vct3(m_body_servo_cf.Force()[3], m_body_servo_cf.Force()[4], m_body_servo_cf.Force()[5]);
+        dhdSetForceAndTorqueAndGripperForce(force[0], force[1], force[2],
+                                            torque[0], torque[1], torque[2],
                                             m_gripper_direction * m_gripper_servo_jf,
                                             m_device_id);
         m_setpoint_cp.Position().Assign(m_measured_cp.Position());
         m_setpoint_cp.Valid() = m_measured_cp.Valid();
         break;
+    }
     case mtsForceDimension::SERVO_CP:
         if (m_new_servo_cp) {
-            drdTrackPos(m_servo_cp.Goal().Translation().X(),
-                        m_servo_cp.Goal().Translation().Y(),
-                        m_servo_cp.Goal().Translation().Z(),
+            const vct3 localGoal = m_base_transform.Inverse() * m_servo_cp.Goal().Translation();
+            drdTrackPos(localGoal.X(),
+                        localGoal.Y(),
+                        localGoal.Z(),
                         m_device_id);
             m_new_servo_cp = false;
             m_setpoint_cp.Position().Assign(m_servo_cp.Goal());
@@ -326,7 +415,12 @@ void mtsForceDimensionDevice::Run(void)
 
 void mtsForceDimensionDevice::Cleanup(void)
 {
-    dhdClose(m_device_id);
+    // Never close a device while its initialization SDK call is in progress.
+    if (m_initialization.valid()) {
+        m_initialization.wait();
+    }
+    drdStop(false, m_device_id);
+    drdClose(m_device_id);
 }
 
 void mtsForceDimensionDevice::GetButtonNames(std::list<std::string> & result) const
@@ -343,47 +437,68 @@ void mtsForceDimensionDevice::GetButtonNames(std::list<std::string> & result) co
 
 void mtsForceDimensionDevice::GetRobotData(void)
 {
-    double rotation[3][3];
-    // position
-    dhdGetPositionAndOrientationFrame(&m_measured_cp.Position().Translation().X(),
-                                      &m_measured_cp.Position().Translation().Y(),
-                                      &m_measured_cp.Position().Translation().Z(),
-                                      rotation,
-                                      m_device_id);
-    m_orientation.Row(0).Assign(rotation[0]);
-    m_orientation.Row(1).Assign(rotation[1]);
-    m_orientation.Row(2).Assign(rotation[2]);
-    // apply rotation offset
-    m_measured_cp.Position().Rotation() = m_orientation;
-    m_measured_cp.Valid() = true;
+    double rotation[3][3] = {};
+    const bool positionValid = dhdGetPositionAndOrientationFrame(
+        &m_local_measured_cp.Position().Translation().X(),
+        &m_local_measured_cp.Position().Translation().Y(),
+        &m_local_measured_cp.Position().Translation().Z(), rotation, m_device_id) >= 0;
+    if (positionValid) {
+        m_orientation.Row(0).Assign(rotation[0]);
+        m_orientation.Row(1).Assign(rotation[1]);
+        m_orientation.Row(2).Assign(rotation[2]);
+        m_local_measured_cp.Position().Rotation() = m_orientation;
+        m_measured_cp.Position() = m_base_transform * m_local_measured_cp.Position();
+    }
+    m_local_measured_cp.SetValid(positionValid);
+    m_measured_cp.SetValid(positionValid);
 
-    // velocity
-    dhdGetLinearVelocity(&m_measured_cv.VelocityLinear().X(),
-                         &m_measured_cv.VelocityLinear().Y(),
-                         &m_measured_cv.VelocityLinear().Z(),
-                         m_device_id);
-    dhdGetAngularVelocityRad(&m_measured_cv.VelocityAngular().X(),
-                             &m_measured_cv.VelocityAngular().Y(),
-                             &m_measured_cv.VelocityAngular().Z(),
-                             m_device_id);
-    m_measured_cv.SetValid(true);
+    const bool linearValid = dhdGetLinearVelocity(
+        &m_local_measured_cv.VelocityLinear().X(),
+        &m_local_measured_cv.VelocityLinear().Y(),
+        &m_local_measured_cv.VelocityLinear().Z(), m_device_id) >= 0;
+    const bool angularValid = dhdGetAngularVelocityRad(
+        &m_local_measured_cv.VelocityAngular().X(),
+        &m_local_measured_cv.VelocityAngular().Y(),
+        &m_local_measured_cv.VelocityAngular().Z(), m_device_id) >= 0;
+    m_local_measured_cv.SetValid(linearValid && angularValid);
+    if (m_local_measured_cv.Valid()) {
+        m_measured_cv.SetVelocityLinear(m_base_transform.Rotation() * m_local_measured_cv.VelocityLinear());
+        m_measured_cv.SetVelocityAngular(m_base_transform.Rotation() * m_local_measured_cv.VelocityAngular());
+    }
+    m_measured_cv.SetValid(m_local_measured_cv.Valid());
 
-    // force
-    dhdGetForceAndTorqueAndGripperForce(&m_body_measured_cf.Force()[0],
-                                        &m_body_measured_cf.Force()[1],
-                                        &m_body_measured_cf.Force()[2],
-                                        &m_body_measured_cf.Force()[3],
-                                        &m_body_measured_cf.Force()[4],
-                                        &m_body_measured_cf.Force()[5],
-                                        &m_gripper_measured_js.Effort().at(0),
-                                        m_device_id);
-    m_body_measured_cf.SetValid(true);
+    double gripperEffort = 0.0;
+    const bool forceValid = dhdGetForceAndTorqueAndGripperForce(
+        &m_body_measured_cf.Force()[0], &m_body_measured_cf.Force()[1], &m_body_measured_cf.Force()[2],
+        &m_body_measured_cf.Force()[3], &m_body_measured_cf.Force()[4], &m_body_measured_cf.Force()[5],
+        &gripperEffort, m_device_id) >= 0;
+    if (forceValid) {
+        const vct3 force = m_base_transform.Rotation()
+            * vct3(m_body_measured_cf.Force()[0], m_body_measured_cf.Force()[1], m_body_measured_cf.Force()[2]);
+        const vct3 torque = m_base_transform.Rotation()
+            * vct3(m_body_measured_cf.Force()[3], m_body_measured_cf.Force()[4], m_body_measured_cf.Force()[5]);
+        for (size_t i = 0; i < 3; ++i) {
+            m_body_measured_cf.Force()[i] = force[i];
+            m_body_measured_cf.Force()[i + 3] = torque[i];
+        }
+    }
+    m_body_measured_cf.SetValid(forceValid);
 
-    // gripper
-    dhdGetGripperAngleRad(&m_gripper_measured_js.Position().at(0), m_device_id);
-    m_gripper_measured_js.Position().at(0) *= m_gripper_direction;
-    dhdGetGripperAngularVelocityRad(&m_gripper_measured_js.Velocity().at(0), m_device_id);
-    m_gripper_measured_js.SetValid(true);
+    const bool gripperPositionValid = dhdGetGripperAngleRad(&m_gripper_measured_js.Position().at(0), m_device_id) >= 0;
+    if (gripperPositionValid) {
+        m_gripper_measured_js.Position().at(0) *= m_gripper_direction;
+    }
+    double gripperVelocity = 0.0;
+    const bool gripperVelocityValid = dhdGetGripperAngularVelocityRad(&gripperVelocity, m_device_id) >= 0;
+    m_gripper_measured_js.Velocity().SetSize(gripperVelocityValid ? 1 : 0);
+    if (gripperVelocityValid) {
+        m_gripper_measured_js.Velocity().at(0) = m_gripper_direction * gripperVelocity;
+    }
+    m_gripper_measured_js.Effort().SetSize(forceValid ? 1 : 0);
+    if (forceValid) {
+        m_gripper_measured_js.Effort().at(0) = m_gripper_direction * gripperEffort;
+    }
+    m_gripper_measured_js.SetValid(gripperPositionValid);
 
     // buttons
     uint currentButtonMask = dhdGetButtonMask(m_device_id);
@@ -416,14 +531,75 @@ void mtsForceDimensionDevice::GetRobotData(void)
 
 void mtsForceDimensionDevice::state_command(const std::string & command)
 {
+    if (m_initialization.valid()) {
+        if (command == "home") {
+            return;
+        } else if (command == "disable") {
+            m_disable_after_initialization = true;
+        } else if (command == "enable") {
+            m_disable_after_initialization = false;
+        } else {
+            m_interface->SendWarning(m_name + ": initialization is in progress; command ignored: " + command);
+        }
+        return;
+    }
+    if (command == "home") {
+        // The dVRK console sends home after enabling, including after each
+        // power-off/on cycle. Home must be idempotent for a calibrated device.
+        if (m_initialized && !m_force_reinitialization && drdIsInitialized(m_device_id)) {
+            m_interface->SendStatus(m_name + ": already homed; reusing initialization");
+            m_operating_state_event(m_operating_state);
+        } else {
+            InitializeDevice(false);
+        }
+        return;
+    }
+    if (command == "unhome") {
+        // Forget the wrapper's calibration only on an explicit request.
+        // Defer SDK recalibration to home instead of resetting the controller.
+        if (drdStop(false, m_device_id) < 0) {
+            InitializationError(std::string("failed to stop before unhome: ") + dhdErrorGetLastStr());
+            return;
+        }
+        m_initialized = false;
+        m_force_reinitialization = true;
+        mControlMode = mtsForceDimension::UNDEFINED;
+        m_new_servo_cp = false;
+        m_body_servo_cf.Force().SetAll(0.0);
+        m_gripper_servo_jf = 0.0;
+        InvalidateData();
+        m_operating_state.IsHomed() = false;
+        m_operating_state.IsBusy() = false;
+        m_operating_state.State() = prmOperatingState::DISABLED;
+        m_operating_state_event(m_operating_state);
+        m_interface->SendStatus(m_name + ": unhomed; next home will initialize and validate");
+        return;
+    }
+    if (command == "enable" && !m_initialized) {
+        // CRTK clients normally enable before requesting home. Enabling here
+        // changes only the logical state; control remains unavailable until homed.
+        m_operating_state.State() = prmOperatingState::ENABLED;
+        m_operating_state_event(m_operating_state);
+        return;
+    }
     std::string humanReadableMessage;
     prmOperatingState::StateType newOperatingState;
     try {
         if (m_operating_state.ValidCommand(prmOperatingState::CommandTypeFromString(command),
                                            newOperatingState, humanReadableMessage)) {
             if (command == "enable") {
+                GetRobotData();
+                if (!m_measured_cp.Valid()) {
+                    InitializationError(std::string("failed to read pose before enable: ") + dhdErrorGetLastStr());
+                    return;
+                }
                 m_operating_state.State() = prmOperatingState::ENABLED;
+                if (!SetControlMode(mtsForceDimension::SERVO_CP)) {
+                    return;
+                }
             } else if (command == "disable") {
+                drdStop(false, m_device_id);
+                mControlMode = mtsForceDimension::UNDEFINED;
                 m_operating_state.State() = prmOperatingState::DISABLED;
             } else {
                 m_interface->SendStatus(this->m_name + ": state command \""
@@ -443,11 +619,21 @@ void mtsForceDimensionDevice::state_command(const std::string & command)
     }
 }
 
-void mtsForceDimensionDevice::SetControlMode(const mtsForceDimension::ControlModeType & mode)
+bool mtsForceDimensionDevice::SetControlMode(const mtsForceDimension::ControlModeType & mode)
 {
+    if (m_initialization.valid()) {
+        // Preserve a Free/hold request made while homing. Motion targets and
+        // applied forces are discarded until valid measurements are available.
+        m_mode_after_initialization = mode == mtsForceDimension::SERVO_CF
+            ? mtsForceDimension::SERVO_CF : mtsForceDimension::SERVO_CP;
+        return false;
+    }
+    if (!m_initialized || m_operating_state.State() != prmOperatingState::ENABLED) {
+        return false;
+    }
     // return if we are already in this mode
     if (mode == mControlMode) {
-        return;
+        return true;
     }
     // transition to new mode
     switch (mode) {
@@ -458,8 +644,7 @@ void mtsForceDimensionDevice::SetControlMode(const mtsForceDimension::ControlMod
         drdRegulateRot(false, m_device_id);
         drdRegulateGrip(false, m_device_id);
         if (drdStart(m_device_id) < 0) {
-            m_interface->SendError(m_name + ": failed to start control loop, "
-                                   + dhdErrorGetLastStr() + " [id:" + m_device_id_string + "]");
+            return InitializationError(std::string("failed to start control loop: ") + dhdErrorGetLastStr());
         }
         // start from current position
         m_servo_cp.Goal().Assign(m_measured_cp.Position());
@@ -477,11 +662,14 @@ void mtsForceDimensionDevice::SetControlMode(const mtsForceDimension::ControlMod
     }
     // assign mode
     mControlMode = mode;
+    return true;
 }
 
 void mtsForceDimensionDevice::body_servo_cf(const prmForceCartesianSet & wrench)
 {
-    SetControlMode(mtsForceDimension::SERVO_CF);
+    if (!SetControlMode(mtsForceDimension::SERVO_CF)) {
+        return;
+    }
     m_body_servo_cf = wrench;
 }
 
@@ -491,24 +679,31 @@ void mtsForceDimensionDevice::gripper_servo_jf(const prmForceTorqueJointSet & ef
         m_interface->SendError(m_name + ": effort vector size for gripper servo_jf must be 1 [id:" + m_device_id_string + "]");
         return;
     }
-    SetControlMode(mtsForceDimension::SERVO_CF);
+    if (!SetControlMode(mtsForceDimension::SERVO_CF)) {
+        return;
+    }
     m_gripper_servo_jf = effortGripper.ForceTorque().at(0) * m_gripper_direction;
 }
 
 void mtsForceDimensionDevice::servo_cp(const prmPositionCartesianSet & position)
 {
-    SetControlMode(mtsForceDimension::SERVO_CP);
+    if (!SetControlMode(mtsForceDimension::SERVO_CP)) {
+        return;
+    }
     m_servo_cp = position;
     m_new_servo_cp = true;
 }
 
 void mtsForceDimensionDevice::move_cp(const prmPositionCartesianSet & position)
 {
-    SetControlMode(mtsForceDimension::MOVE_CP);
+    if (!SetControlMode(mtsForceDimension::MOVE_CP)) {
+        return;
+    }
     m_servo_cp = position;
-    drdMoveToPos(m_servo_cp.Goal().Translation().X(),
-                 m_servo_cp.Goal().Translation().Y(),
-                 m_servo_cp.Goal().Translation().Z(),
+    const vct3 localGoal = m_base_transform.Inverse() * m_servo_cp.Goal().Translation();
+    drdMoveToPos(localGoal.X(),
+                 localGoal.Y(),
+                 localGoal.Z(),
                  false,
                  m_device_id);
     m_operating_state.IsBusy() = true;
@@ -523,19 +718,30 @@ drdMoveToGrip(m_gripper_servo_jp, false, m_device_id);
 
 void mtsForceDimensionDevice::hold(void)
 {
-    SetControlMode(mtsForceDimension::SERVO_CP);
+    if (!SetControlMode(mtsForceDimension::SERVO_CP)) {
+        return;
+    }
     m_servo_cp.Goal().Assign(m_measured_cp.Position());
     dhdGetGripperGap(&m_gripper_servo_jp, m_device_id);
 }
 
 void mtsForceDimensionDevice::free(void)
 {
-    SetControlMode(mtsForceDimension::SERVO_CF);
+    if (m_initialization.valid()) {
+        m_gravity_after_initialization = true;
+    }
+    if (!SetControlMode(mtsForceDimension::SERVO_CF)) {
+        return;
+    }
     use_gravity_compensation(true);
 }
 
 void mtsForceDimensionDevice::use_gravity_compensation(const bool & gravity)
 {
+    if (m_initialization.valid()) {
+        m_gravity_after_initialization = gravity;
+        return;
+    }
     if (gravity) {
         dhdSetGravityCompensation(DHD_ON, m_device_id);
     } else {
@@ -561,6 +767,8 @@ void mtsForceDimension::Configure(const std::string & filename)
     NoSerialDevicesType noSerialDevices;
     typedef std::map<int, std::string> SerialDevicesType;
     SerialDevicesType serialDevices;
+    std::map<std::string, prmBaseFrame> baseFrames;
+    std::map<std::string, bool> forceInitialization;
 
     if (filename != "") {
         // read JSON file passed as param, see configAtracsysFusionTrack.json for an example
@@ -593,6 +801,53 @@ void mtsForceDimension::Configure(const std::string & filename)
                                          << std::endl;
                 return;
             }
+            prmBaseFrame baseFrame;
+            baseFrame.reference_frame() = deviceName + "_base";
+            if (jsonValue.isMember("base_frame")) {
+                const Json::Value & jsonBase = jsonValue["base_frame"];
+                if (!jsonBase.isObject() || jsonBase.isMember("component") || jsonBase.isMember("interface")) {
+                    throw std::runtime_error(deviceName + ": base_frame must be a fixed frame object");
+                }
+                if (jsonBase.isMember("reference_frame")) {
+                    if (!jsonBase["reference_frame"].isString() || jsonBase["reference_frame"].asString().empty()) {
+                        throw std::runtime_error(deviceName + ": base_frame.reference_frame must be a nonempty string");
+                    }
+                    baseFrame.reference_frame() = jsonBase["reference_frame"].asString();
+                }
+                if (jsonBase.isMember("transform")) {
+                    const Json::Value & matrix = jsonBase["transform"];
+                    if (!matrix.isArray() || matrix.size() != 4) {
+                        throw std::runtime_error(deviceName + ": base_frame.transform must be a 4x4 matrix");
+                    }
+                    for (Json::ArrayIndex row = 0; row < 4; ++row) {
+                        if (!matrix[row].isArray() || matrix[row].size() != 4) {
+                            throw std::runtime_error(deviceName + ": base_frame.transform must be a 4x4 matrix");
+                        }
+                        for (Json::ArrayIndex col = 0; col < 4; ++col) {
+                            if (!matrix[row][col].isNumeric() || !std::isfinite(matrix[row][col].asDouble())) {
+                                throw std::runtime_error(deviceName + ": base_frame.transform entries must be finite numbers");
+                            }
+                            baseFrame.transform().Element(row, col) = matrix[row][col].asDouble();
+                        }
+                    }
+                    const auto rotation = baseFrame.transform().Rotation();
+                    vct3 cross;
+                    cross.CrossProductOf(rotation.Column(0), rotation.Column(1));
+                    if (!rotation.IsNormalized(1e-6)
+                        || std::abs(vctDotProduct(cross, rotation.Column(2)) - 1.0) > 1e-6
+                        || std::abs(matrix[3][0].asDouble()) > 1e-9
+                        || std::abs(matrix[3][1].asDouble()) > 1e-9
+                        || std::abs(matrix[3][2].asDouble()) > 1e-9
+                        || std::abs(matrix[3][3].asDouble() - 1.0) > 1e-9) {
+                        throw std::runtime_error(deviceName + ": base_frame.transform must be a proper rigid transform");
+                    }
+                }
+            }
+            if (jsonValue.isMember("force_initialization") && !jsonValue["force_initialization"].isBool()) {
+                throw std::runtime_error(deviceName + ": force_initialization must be a boolean");
+            }
+            baseFrames[deviceName] = baseFrame;
+            forceInitialization[deviceName] = jsonValue.get("force_initialization", false).asBool();
             int deviceSerial = jsonValue["serial"].asInt();
             if (deviceSerial == 0) {
                 noSerialDevices.push_back(deviceName);
@@ -639,7 +894,7 @@ void mtsForceDimension::Configure(const std::string & filename)
         if (deviceId == -1) {
             CMN_LOG_CLASS_INIT_ERROR << "Configure: failed to open device "
                                      << i << ", id: " << deviceId << std::endl;
-
+            continue;
         }
         std::string systemName = dhdGetSystemName(deviceId);
         bool hasSerial = true;
@@ -678,6 +933,9 @@ void mtsForceDimension::Configure(const std::string & filename)
                 deviceName = tempName.str();
             }
         }
+        if (baseFrames.find(deviceName) == baseFrames.end()) {
+            baseFrames[deviceName].reference_frame() = deviceName + "_base";
+        }
         // create list of buttons based on device type
         std::list<mtsInterfaceProvided *> buttonInterfaces;
         if (dhdGetSystemType(deviceId) == DHD_DEVICE_FALCON) {
@@ -701,10 +959,12 @@ void mtsForceDimension::Configure(const std::string & filename)
         }
         mtsForceDimensionDevice * device =
             new mtsForceDimensionDevice(deviceId, deviceName,
+                                        baseFrames[deviceName], forceInitialization[deviceName],
                                         stateTable, interfaceProvided,
                                         buttonInterfaces);
         mDevices.push_back(device);
     }
+    mConfigured = true;
 }
 
 
@@ -771,5 +1031,4 @@ void mtsForceDimension::Cleanup(void)
          ++device) {
         (*device)->Cleanup();
     }
-    drdClose();
 }

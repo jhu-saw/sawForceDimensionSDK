@@ -1,0 +1,66 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "sawForceDimensionSDK device configuration",
+  "description": "Maps connected devices to CRTK interface names and optional fixed base frames. Initialization starts only after an explicit home command.",
+  "type": "object",
+  "required": ["devices"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional reference to this schema for editor validation."
+    },
+    "devices": {
+      "type": "array",
+      "description": "Device assignments. Names must be unique; nonzero serial numbers must not be repeated. Entries with serial 0 are assigned in order to devices without a matching serial.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "serial"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Name of the device's provided CRTK interface."
+          },
+          "serial": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65535,
+            "description": "Device serial number; use 0 for a device without a usable serial number, such as a Novint Falcon."
+          },
+          "force_initialization": {
+            "type": "boolean",
+            "default": false,
+            "description": "On the first explicit home after startup, force AutoInit and the CheckInit endstop validation even if the device is already initialized. These operations can move the device."
+          },
+          "base_frame": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Fixed transform from native SDK coordinates to the named reference frame. Omission uses identity and <name>_base.",
+            "properties": {
+              "reference_frame": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Name of the reference frame; defaults to <name>_base."
+              },
+              "transform": {
+                "type": "array",
+                "minItems": 4,
+                "maxItems": 4,
+                "description": "4x4 row-major homogeneous transform. The rotation must be orthonormal with determinant +1 and the final row must be [0, 0, 0, 1]. Rigid-transform validity is checked by the component, not this schema.",
+                "items": {
+                  "type": "array",
+                  "minItems": 4,
+                  "maxItems": 4,
+                  "items": {"type": "number"}
+                },
+                "default": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -20,6 +20,7 @@ set (REQUIRED_CISST_LIBRARIES cisstCommon
                               cisstParameterTypes)
 
 find_package (cisst 1.5 REQUIRED COMPONENTS ${REQUIRED_CISST_LIBRARIES})
+find_package (Threads REQUIRED)
 
 if (NOT CISST_HAS_JSON)
   message( FATAL_ERROR "sawForceDimensionSDK requires cisst to be built with JSON" )
@@ -90,7 +91,8 @@ if (force_dimension_sdk_FOUND)
                          ${force_dimension_sdk_LIBRARY_DHD}
                          ${force_dimension_sdk_LIBRARY_DRD}
                          usb-1.0
-                         ${cisst_LIBRARIES})
+                         ${cisst_LIBRARIES}
+                         Threads::Threads)
 
   # Install target for headers and library
   install (DIRECTORY

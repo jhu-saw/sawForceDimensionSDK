@@ -132,6 +132,69 @@ The configuration file can be used to rename the devices based on their serial n
 }
 ```
 
+## Device base frames and initialization
+
+The [device configuration schema](core/share/saw-force-dimension.schema.json)
+documents the available fields and can be used by JSON Schema-aware editors.
+Schema validation checks the structure; the component additionally checks that
+transforms are rigid and nonzero serial numbers are unique.
+
+Each entry in `devices` accepts an optional fixed `base_frame`, using the same
+`reference_frame` and homogeneous `transform` fields as sawHaplyService:
+
+```json
+{
+    "devices": [
+        {
+            "name": "MTMR",
+            "serial": 11311,
+            "force_initialization": false,
+            "base_frame": {
+                "reference_frame": "user",
+                "transform": [[0, 1, 0, 0],
+                              [0, 0, -1, 0],
+                              [-1, 0, 0, 0],
+                              [0, 0, 0, 1]]
+            }
+        }
+    ]
+}
+```
+
+The transform maps native SDK coordinates into the named reference frame.
+Omitting it preserves the identity transform and `<name>_base` reference.
+Only fixed, finite rigid transforms with proper rotations are accepted.
+`measured_cp`, `measured_cv`, and `setpoint_cp` use the configured frame;
+`local/measured_cp` and `local/measured_cv` retain the SDK frame. A `base_frame`
+read command exposes the configuration. Position commands use the inverse
+transform. The existing wrench interface uses SDK base-axis conventions:
+force and torque vectors are rotated into the configured frame for readings
+and back into SDK coordinates for commands. Wrenches remain applied at the
+handle, so base translation does not introduce a lever-arm torque.
+
+At startup, a device that has retained its initialization is shown as homed.
+This normally happens when the application is restarted while the device remains
+powered. After a power cycle or reset, the device will need to be homed again.
+Startup does not move the device, and the device remains disabled until enabled.
+The measured position updates while the initialized device is disabled.
+
+To home an unhomed device, press **Home** in its Qt widget or request homing
+from the console. The device may move during homing, so clear its workspace
+before starting. The operating state shows **HOMING** and **Busy** until the
+operation finishes. Repeated Home requests during homing have no effect.
+
+To request a full recalibration, right-click the operating-state widget and
+select **Unhome**, then press **Home**. Full recalibration checks the device's
+range of motion and can sweep its endstops. Setting `force_initialization` to
+`true` in the configuration also requests a full recalibration on the first
+Home request after each application startup, even if the device is already
+shown as homed. The default is `false`.
+
+If homing or a device reading fails, the device enters a fault state. Clear its
+workspace and request Home again. If Disable is requested during homing, the
+device remains disabled when homing finishes. Close the application before
+using the device with another application.
+
 ## ROS
 
 If you also want to use the ROS node for ROS 1, run:
