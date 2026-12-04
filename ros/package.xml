@@ -5,7 +5,8 @@
   <description>The Force Dimension SDK ROS package</description>
   <maintainer email="anton.deguet@jhu.edu">Anton Deguet</maintainer>
   <author email="anton.deguet@jhu.edu">Anton Deguet</author>
-  <license>cisst</license>
+  <license>MIT</license>
+  <license>LicenseRef-CISST</license>
   <url>https://github.com/jhu-saw/sawForceDimensionSDK</url>
 
   <buildtool_depend condition="$ROS_VERSION == 1">catkin</buildtool_depend>

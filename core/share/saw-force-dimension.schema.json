@@ -1,5 +1,6 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "$comment": "SPDX-License-Identifier: MIT OR LicenseRef-CISST",
   "title": "sawForceDimensionSDK device configuration",
   "description": "Maps connected devices to CRTK interface names and optional fixed base frames. Initialization starts only after an explicit home command.",
   "type": "object",
